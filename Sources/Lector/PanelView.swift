@@ -15,8 +15,6 @@ struct PanelView: View {
     @ObservedObject var readingSession: ReadingSession
     @ObservedObject var permissionManager: PermissionManager
 
-    @State private var selectedVoiceIdentifier: String = AVSpeechSynthesisVoice.speechVoices().first?.identifier ?? ""
-
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     }
@@ -41,9 +39,9 @@ struct PanelView: View {
         .background(panelBackground)
         .onAppear {
             permissionManager.checkPermissions()
-            let voices = AVSpeechSynthesisVoice.speechVoices()
-            if selectedVoiceIdentifier.isEmpty, let first = voices.first {
-                selectedVoiceIdentifier = first.identifier
+            if readingSession.selectedVoiceIdentifier.isEmpty,
+               let first = AVSpeechSynthesisVoice.speechVoices().first {
+                readingSession.selectedVoiceIdentifier = first.identifier
             }
         }
     }
@@ -182,7 +180,7 @@ struct PanelView: View {
             }
             .padding(.horizontal, 14)
 
-            Text("⌘⇧R anywhere to start reading")
+            Text("⌘⌥R anywhere to start reading")
                 .font(.system(size: 11))
                 .foregroundStyle(DS.Colors.textTertiary)
                 .padding(.horizontal, 14)
@@ -257,7 +255,7 @@ struct PanelView: View {
                 Text("Voice")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DS.Colors.textSecondary)
-                Picker("Voice", selection: $selectedVoiceIdentifier) {
+                Picker("Voice", selection: $readingSession.selectedVoiceIdentifier) {
                     ForEach(AVSpeechSynthesisVoice.speechVoices(), id: \.identifier) { voice in
                         Text(voiceDisplayName(voice)).tag(voice.identifier)
                     }

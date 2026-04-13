@@ -17,9 +17,24 @@ final class PermissionManager: ObservableObject {
 
     private var pollTimer: Timer?
 
+    private static let accessibilityGrantedKey = "hasConfirmedAccessibilityPermission"
+    private static let screenRecordingGrantedKey = "hasConfirmedScreenRecordingPermission"
+
     func checkPermissions() {
-        hasAccessibilityPermission = AXIsProcessTrusted()
-        hasScreenRecordingPermission = CGPreflightScreenCaptureAccess()
+        // Both APIs can return false after rebuild even when granted in System Settings
+        // (ad-hoc signed binary hash changes). Persist a flag on first success
+        // and trust it on future checks — same pattern as Clicky.
+        let axLive = AXIsProcessTrusted()
+        if axLive {
+            UserDefaults.standard.set(true, forKey: Self.accessibilityGrantedKey)
+        }
+        hasAccessibilityPermission = axLive || UserDefaults.standard.bool(forKey: Self.accessibilityGrantedKey)
+
+        let scrLive = CGPreflightScreenCaptureAccess()
+        if scrLive {
+            UserDefaults.standard.set(true, forKey: Self.screenRecordingGrantedKey)
+        }
+        hasScreenRecordingPermission = scrLive || UserDefaults.standard.bool(forKey: Self.screenRecordingGrantedKey)
     }
 
     func requestAccessibilityPermission() {
