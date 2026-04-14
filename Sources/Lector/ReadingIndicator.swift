@@ -64,6 +64,8 @@ struct BuddyTriangleView: View {
 struct BuddyActiveView: View {
     let state: ReadingState
     let appName: String
+    let currentWord: String
+    let showWordText: Bool  // true when source app is not active
     let onTap: () -> Void
 
     var body: some View {
@@ -82,10 +84,18 @@ struct BuddyActiveView: View {
                 Circle()
                     .fill(dotColor)
                     .frame(width: 6, height: 6)
-                Text(labelText)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DS.Colors.textPrimary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(labelText)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DS.Colors.textPrimary)
+                        .lineLimit(1)
+                    if showWordText, !currentWord.isEmpty {
+                        Text("« \(currentWord) »")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(DS.Colors.highlightColor)
+                            .lineLimit(1)
+                    }
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
@@ -127,6 +137,8 @@ final class ReadingIndicatorManager {
     private var panel: BuddyPanel?
     private var trackingTimer: Timer?
     private var stateCancellable: AnyCancellable?
+    private var wordCancellable: AnyCancellable?
+    private var appActiveCancellable: AnyCancellable?
     private weak var readingSession: ReadingSession?
 
     // Spring physics (matches Clicky: response=0.2, dampingFraction=0.6)
@@ -155,6 +167,20 @@ final class ReadingIndicatorManager {
             .sink { [weak self] state in
                 self?.currentState = state
                 self?.rebuildContent()
+            }
+
+        wordCancellable = session.$currentWordText
+            .throttle(for: .milliseconds(200), scheduler: RunLoop.main, latest: true)
+            .sink { [weak self] _ in
+                guard let self, self.currentState == .reading || self.currentState == .paused else { return }
+                self.rebuildContent()
+            }
+
+        appActiveCancellable = session.$isSourceAppActive
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.currentState == .reading || self.currentState == .paused else { return }
+                self.rebuildContent()
             }
 
         // Seed position
@@ -206,42 +232,72 @@ final class ReadingIndicatorManager {
         }
     }
 
-    private func showIdle() {
-        let view = BuddyTriangleView(onTap: { [weak self] in
-            self?.readingSession?.startReading()
-        })
-        let host = NSHostingView(rootView: view)
-        let size = NSSize(width: 36, height: 36)
+    private var hostingView: NSHostingView<AnyView>?
 
-        if panel == nil {
-            panel = BuddyPanel(size: size)
-        }
-        host.frame = NSRect(origin: .zero, size: size)
-        panel?.contentView = host
-        panel?.setContentSize(size)
-        panel?.orderFrontRegardless()
+    private func showIdle() {
+        let view = AnyView(BuddyTriangleView(onTap: { [weak self] in
+            self?.readingSession?.startReading()
+        }))
+        applyView(view, size: NSSize(width: 36, height: 36))
     }
 
     private func showActive(state: ReadingState) {
         let appName = targetAppName()
-        let view = BuddyActiveView(
+        let currentWord = readingSession?.currentWordText ?? ""
+        let showWordText = !(readingSession?.isSourceAppActive ?? true)
+        let view = AnyView(BuddyActiveView(
             state: state,
             appName: appName,
+            currentWord: currentWord,
+            showWordText: showWordText,
             onTap: { [weak self] in self?.readingSession?.stop() }
-        )
-        let host = NSHostingView(rootView: view)
-        host.needsLayout = true
-        host.layoutSubtreeIfNeeded()
-        let fitted = host.fittingSize
-        let size = NSSize(width: max(fitted.width, 60), height: max(fitted.height, 36))
+        ))
+        applyView(view, size: nil)
+    }
 
+    private var applyPending = false
+
+    private func applyView(_ view: AnyView, size fixedSize: NSSize?) {
         if panel == nil {
-            panel = BuddyPanel(size: size)
+            let p = BuddyPanel(size: NSSize(width: 240, height: 44))
+            panel = p
         }
-        host.frame = NSRect(origin: .zero, size: size)
-        panel?.contentView = host
-        panel?.setContentSize(size)
-        panel?.orderFrontRegardless()
+        guard let panel else { return }
+
+        if let host = hostingView {
+            host.rootView = view
+        } else {
+            let host = NSHostingView(rootView: view)
+            host.autoresizingMask = [.width, .height]
+            panel.contentView = host
+            hostingView = host
+        }
+
+        // Defer layout + resize to next runloop tick to avoid mid-layout crashes
+        if !applyPending {
+            applyPending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let panel = self.panel, let host = self.hostingView else {
+                    self?.applyPending = false
+                    return
+                }
+                self.applyPending = false
+
+                if let fixedSize {
+                    panel.setContentSize(fixedSize)
+                    host.frame = NSRect(origin: .zero, size: fixedSize)
+                } else {
+                    let fitted = host.fittingSize
+                    let size = NSSize(width: max(fitted.width, 60), height: max(fitted.height, 36))
+                    panel.setContentSize(size)
+                    host.frame = NSRect(origin: .zero, size: size)
+                }
+
+                if !panel.isVisible {
+                    panel.orderFrontRegardless()
+                }
+            }
+        }
     }
 
     private func targetAppName() -> String {

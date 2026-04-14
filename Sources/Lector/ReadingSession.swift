@@ -18,6 +18,8 @@ private func llog(_ msg: String) {
 final class ReadingSession: ObservableObject, @preconcurrency ReadingSessionOverlayBinding {
     @Published var state: ReadingState = .idle
     @Published var currentWordRect: CGRect? = nil
+    @Published var currentWordText: String = ""
+    @Published var isSourceAppActive: Bool = true
 
     @Published var speechRate: Float = UserDefaults.standard.object(forKey: "speechRate") as? Float ?? 0.5 {
         didSet { UserDefaults.standard.set(speechRate, forKey: "speechRate") }
@@ -28,12 +30,21 @@ final class ReadingSession: ObservableObject, @preconcurrency ReadingSessionOver
     @Published var selectedVoiceIdentifier: String = UserDefaults.standard.string(forKey: "selectedVoiceIdentifier") ?? "" {
         didSet { UserDefaults.standard.set(selectedVoiceIdentifier, forKey: "selectedVoiceIdentifier") }
     }
+    @Published var selectedKokoroVoice: String = UserDefaults.standard.string(forKey: "selectedKokoroVoice") ?? "af_heart" {
+        didSet { UserDefaults.standard.set(selectedKokoroVoice, forKey: "selectedKokoroVoice") }
+    }
 
     private let textExtractor = TextExtractor()
-    private let speechEngine = SpeechEngine()
+    let speechEngine = SpeechEngine()
     private let overlayManager = OverlayWindowManager()
 
     private var currentWords: [WordInfo] = []
+    private var sourceAppBundleId: String?
+    private var appObserver: NSObjectProtocol?
+    private var scrollMonitor: Any?
+    private var scrollDeltaY: CGFloat = 0
+    private var scrolling: Bool = false
+    private var scrollStopTimer: Timer?
 
     init() {
         speechEngine.onWordSpoken = { [weak self] range in
@@ -41,6 +52,27 @@ final class ReadingSession: ObservableObject, @preconcurrency ReadingSessionOver
         }
         speechEngine.onFinished = { [weak self] in
             self?.handleFinished()
+        }
+
+        // Watch for app activation changes to hide/show overlay
+        appObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor in
+                guard let self, self.state == .reading || self.state == .paused else { return }
+                if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                    let isSource = app.bundleIdentifier == self.sourceAppBundleId
+                    self.isSourceAppActive = isSource
+                    if isSource {
+                        self.overlayManager.createOverlays(readingSession: self)
+                    } else {
+                        self.currentWordRect = nil
+                        self.overlayManager.destroyOverlays()
+                    }
+                }
+            }
         }
     }
 
@@ -59,11 +91,29 @@ final class ReadingSession: ObservableObject, @preconcurrency ReadingSessionOver
 
         state = .extracting
         currentWordRect = nil
+        currentWordText = ""
         currentWords = []
+        scrollDeltaY = 0
+        scrolling = false
+
+        // Capture the frontmost app BEFORE dismissing our UI
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let isLector = frontApp?.bundleIdentifier == Bundle.main.bundleIdentifier
+        // If Lector is frontmost, find the app behind it
+        if isLector {
+            let apps = NSWorkspace.shared.runningApplications.filter {
+                $0.isActive == false && $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier
+            }
+            sourceAppBundleId = apps.first?.bundleIdentifier
+        } else {
+            sourceAppBundleId = frontApp?.bundleIdentifier
+        }
+        isSourceAppActive = true
+        startScrollMonitor()
 
         Task {
             // Brief delay for the panel to dismiss and focus to shift back
-            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(for: .milliseconds(300))
 
             do {
                 let cursor = NSEvent.mouseLocation
@@ -96,12 +146,35 @@ final class ReadingSession: ObservableObject, @preconcurrency ReadingSessionOver
                 currentWords = wordsToTrack
                 overlayManager.createOverlays(readingSession: self)
 
-                let voice: AVSpeechSynthesisVoice? = selectedVoiceIdentifier.isEmpty
+                let systemVoice: AVSpeechSynthesisVoice? = selectedVoiceIdentifier.isEmpty
                     ? nil
                     : AVSpeechSynthesisVoice(identifier: selectedVoiceIdentifier)
 
-                speechEngine.speak(text: textToRead, rate: speechRate, voice: voice)
+                llog("about to speak, engine=\(speechEngine.selectedEngine), text=\(textToRead.prefix(80))...")
                 state = .reading
+                do {
+                    llog("calling speechEngine.speak()")
+                    try await speechEngine.speak(
+                        text: textToRead,
+                        rate: speechRate,
+                        systemVoice: systemVoice,
+                        neuralVoiceIdentifier: selectedKokoroVoice
+                    )
+                    llog("speechEngine.speak() completed normally")
+                } catch is CancellationError {
+                    llog("speechEngine.speak() cancelled")
+                    if state == .reading {
+                        stop()
+                    }
+                } catch {
+                    llog("speechEngine.speak() error: \(error)")
+                    speechEngine.stop()
+                    overlayManager.destroyOverlays()
+                    currentWords = []
+                    currentWordRect = nil
+                    currentWordText = ""
+                    state = .error(error.localizedDescription)
+                }
             } catch {
                 state = .error(error.localizedDescription)
             }
@@ -122,8 +195,13 @@ final class ReadingSession: ObservableObject, @preconcurrency ReadingSessionOver
 
     func stop() {
         speechEngine.stop()
+        stopScrollMonitor()
         currentWords = []
         currentWordRect = nil
+        currentWordText = ""
+        scrollDeltaY = 0
+        sourceAppBundleId = nil
+        isSourceAppActive = true
         overlayManager.destroyOverlays()
         state = .idle
     }
@@ -207,18 +285,69 @@ final class ReadingSession: ObservableObject, @preconcurrency ReadingSessionOver
     // MARK: - Callbacks
 
     private func handleWordSpoken(range: NSRange) {
-        // Find the word whose range intersects with the speech range
         if let wordInfo = currentWords.first(where: {
             NSIntersectionRange($0.range, range).length > 0
         }) {
-            currentWordRect = wordInfo.screenBounds != .zero ? wordInfo.screenBounds : nil
+            currentWordText = wordInfo.text
+            // Only show overlay if source app active AND not scrolling
+            if isSourceAppActive, !scrolling, wordInfo.screenBounds != .zero {
+                var rect = wordInfo.screenBounds
+                rect.origin.y += scrollDeltaY
+                currentWordRect = rect
+            } else {
+                currentWordRect = nil
+            }
         }
     }
 
     private func handleFinished() {
+        stopScrollMonitor()
         currentWordRect = nil
+        currentWordText = ""
         currentWords = []
+        scrollDeltaY = 0
+        sourceAppBundleId = nil
+        isSourceAppActive = true
         overlayManager.destroyOverlays()
         state = .idle
+    }
+
+    // MARK: - Scroll Tracking
+
+    private func startScrollMonitor() {
+        stopScrollMonitor()
+        scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            Task { @MainActor in
+                guard let self, self.isSourceAppActive else { return }
+
+                self.scrollDeltaY += event.scrollingDeltaY
+
+                // Hide highlight while scrolling
+                if !self.scrolling {
+                    self.scrolling = true
+                    self.currentWordRect = nil
+                }
+
+                // Re-show highlight 0.3s after scroll stops
+                self.scrollStopTimer?.invalidate()
+                self.scrollStopTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { _ in
+                    Task { @MainActor in
+                        self.scrolling = false
+                        if let range = self.speechEngine.currentWordRange {
+                            self.handleWordSpoken(range: range)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopScrollMonitor() {
+        scrollStopTimer?.invalidate()
+        scrollStopTimer = nil
+        if let monitor = scrollMonitor {
+            NSEvent.removeMonitor(monitor)
+            scrollMonitor = nil
+        }
     }
 }

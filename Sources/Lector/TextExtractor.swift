@@ -31,7 +31,12 @@ final class TextExtractor {
     func extract() async throws -> ExtractionResult {
         // Try AX first
         if let result = try? extractViaAccessibility(), !result.words.isEmpty {
-            return result
+            // If all words have zero bounds, AX didn't give us real positions
+            // (common with Chrome, Electron apps) — fall back to OCR
+            let hasRealBounds = result.words.contains { $0.screenBounds != .zero }
+            if hasRealBounds {
+                return result
+            }
         }
         // Fallback to OCR
         return try await extractViaOCR()

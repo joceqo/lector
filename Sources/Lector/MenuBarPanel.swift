@@ -70,6 +70,7 @@ final class MenuBarPanelManager: NSObject {
     private func setUpPanel() {
         let root = PanelView(
             readingSession: readingSession,
+            speechEngine: readingSession.speechEngine,
             permissionManager: permissionManager
         )
         let host = NSHostingView(rootView: root)

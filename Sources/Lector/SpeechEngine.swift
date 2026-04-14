@@ -1,97 +1,151 @@
 import AVFoundation
+import SwiftUI
 
 @MainActor
-class SpeechEngine: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+final class SpeechEngine: ObservableObject {
 
-    // MARK: - Published State
+    private static let engineDefaultsKey = "selectedTTSEngine"
+    private static let supertonicVoiceKey = "selectedSupertonicVoice"
 
-    @Published var isSpeaking: Bool = false
-    @Published var isPaused: Bool = false
+    @Published private(set) var isSpeaking: Bool = false
+    @Published private(set) var isPaused: Bool = false
     @Published var currentWordRange: NSRange? = nil
 
-    // MARK: - Stored Properties
+    @Published var selectedEngine: TTSEngine {
+        didSet {
+            UserDefaults.standard.set(selectedEngine.persistenceKey, forKey: Self.engineDefaultsKey)
+        }
+    }
 
-    private let synthesizer = AVSpeechSynthesizer()
+    @Published var selectedSupertonicVoice: String {
+        didSet {
+            UserDefaults.standard.set(selectedSupertonicVoice, forKey: Self.supertonicVoiceKey)
+        }
+    }
+
+    @Published var supertonicModelsReady: Bool = SupertonicTTSProvider.modelsExist()
+    @Published var supertonicDownloading: Bool = false
+
     var onWordSpoken: ((NSRange) -> Void)?
     var onFinished: (() -> Void)?
 
-    // MARK: - Init
+    private let systemProvider = SystemTTSProvider()
+    private let kokoroProvider = KokoroTTSProvider()
+    private let supertonicProvider = SupertonicTTSProvider()
 
-    override init() {
-        super.init()
-        synthesizer.delegate = self
+    init() {
+        let initial: TTSEngine
+        if let raw = UserDefaults.standard.string(forKey: Self.engineDefaultsKey) {
+            initial = TTSEngine.fromStored(raw)
+        } else {
+            initial = .system
+        }
+        _selectedEngine = Published(initialValue: initial)
+        _selectedSupertonicVoice = Published(
+            initialValue: UserDefaults.standard.string(forKey: Self.supertonicVoiceKey) ?? "M1"
+        )
     }
 
-    // MARK: - Controls
-
-    func speak(text: String, rate: Float, voice: AVSpeechSynthesisVoice?) {
+    func speak(
+        text: String,
+        rate: Float,
+        systemVoice: AVSpeechSynthesisVoice?,
+        neuralVoiceIdentifier: String?
+    ) async throws {
         stop()
 
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.rate = rate
-        utterance.pitchMultiplier = 1.0
-        if let voice = voice {
-            utterance.voice = voice
+        let engine = selectedEngine
+
+        let onBegan: () -> Void = { [weak self] in
+            self?.isSpeaking = true
+            self?.isPaused = false
         }
 
-        synthesizer.speak(utterance)
-    }
-
-    func pause() {
-        synthesizer.pauseSpeaking(at: .word)
-    }
-
-    func resume() {
-        synthesizer.continueSpeaking()
-    }
-
-    func stop() {
-        synthesizer.stopSpeaking(at: .immediate)
-        isSpeaking = false
-        isPaused = false
-        currentWordRange = nil
-    }
-
-    // MARK: - AVSpeechSynthesizerDelegate
-
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                       willSpeakRangeOfSpeechString characterRange: NSRange,
-                                       utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.currentWordRange = characterRange
-            self.onWordSpoken?(characterRange)
+        let onWord: (NSRange) -> Void = { [weak self] range in
+            self?.currentWordRange = range
+            self?.onWordSpoken?(range)
         }
-    }
 
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                       didStart utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.isSpeaking = true
-            self.isPaused = false
-        }
-    }
-
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                       didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in
+        let onDone: () -> Void = { [weak self] in
+            guard let self else { return }
             self.isSpeaking = false
             self.isPaused = false
             self.currentWordRange = nil
             self.onFinished?()
         }
-    }
 
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                       didPause utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.isPaused = true
+        switch engine {
+        case .system:
+            try await systemProvider.speak(
+                text: text,
+                rate: rate,
+                systemVoice: systemVoice,
+                neuralVoiceIdentifier: nil,
+                onSpeakingBegan: onBegan,
+                onWordSpoken: onWord,
+                onFinished: onDone
+            )
+        case .kokoro:
+            try await kokoroProvider.speak(
+                text: text,
+                rate: rate,
+                systemVoice: nil,
+                neuralVoiceIdentifier: neuralVoiceIdentifier,
+                onSpeakingBegan: onBegan,
+                onWordSpoken: onWord,
+                onFinished: onDone
+            )
+        case .supertonic:
+            try await supertonicProvider.speak(
+                text: text,
+                rate: rate,
+                systemVoice: nil,
+                neuralVoiceIdentifier: selectedSupertonicVoice,
+                onSpeakingBegan: onBegan,
+                onWordSpoken: onWord,
+                onFinished: onDone
+            )
         }
     }
 
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
-                                       didContinue utterance: AVSpeechUtterance) {
-        Task { @MainActor in
-            self.isPaused = false
+    func pause() {
+        provider(for: selectedEngine).pause()
+        isPaused = provider(for: selectedEngine).isPaused
+    }
+
+    func resume() {
+        provider(for: selectedEngine).resume()
+        isPaused = provider(for: selectedEngine).isPaused
+    }
+
+    func stop() {
+        systemProvider.stop()
+        kokoroProvider.stop()
+        supertonicProvider.stop()
+        isSpeaking = false
+        isPaused = false
+        currentWordRange = nil
+    }
+
+    func downloadSupertonicModels() {
+        guard !supertonicDownloading else { return }
+        supertonicDownloading = true
+        Task {
+            do {
+                try await supertonicProvider.downloadModels(voiceId: selectedSupertonicVoice)
+                supertonicModelsReady = true
+            } catch {
+                // Download failed — user can retry
+            }
+            supertonicDownloading = false
+        }
+    }
+
+    private func provider(for engine: TTSEngine) -> TTSProvider {
+        switch engine {
+        case .system: systemProvider
+        case .kokoro: kokoroProvider
+        case .supertonic: supertonicProvider
         }
     }
 }

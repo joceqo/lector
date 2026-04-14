@@ -13,6 +13,7 @@ enum HighlightStyle: String, CaseIterable {
 
 struct PanelView: View {
     @ObservedObject var readingSession: ReadingSession
+    @ObservedObject var speechEngine: SpeechEngine
     @ObservedObject var permissionManager: PermissionManager
 
     private var appVersion: String {
@@ -42,6 +43,9 @@ struct PanelView: View {
             if readingSession.selectedVoiceIdentifier.isEmpty,
                let first = AVSpeechSynthesisVoice.speechVoices().first {
                 readingSession.selectedVoiceIdentifier = first.identifier
+            }
+            if !KokoroTTSProvider.bundledVoiceList.contains(readingSession.selectedKokoroVoice) {
+                readingSession.selectedKokoroVoice = KokoroTTSProvider.bundledVoiceList.first ?? "af_heart"
             }
         }
     }
@@ -158,15 +162,6 @@ struct PanelView: View {
 
     private var controlsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button {
-                readingSession.startReading()
-            } label: {
-                Text("Read Screen")
-            }
-            .buttonStyle(DSPrimaryButtonStyle())
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
-
             HStack(spacing: 10) {
                 pauseResumeButton
                 Button {
@@ -179,8 +174,9 @@ struct PanelView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 14)
+            .padding(.top, 14)
 
-            Text("⌘⌥R anywhere to start reading")
+            Text("\u{2318}\u{2325}R anywhere to start reading")
                 .font(.system(size: 11))
                 .foregroundStyle(DS.Colors.textTertiary)
                 .padding(.horizontal, 14)
@@ -242,25 +238,139 @@ struct PanelView: View {
                 Text("Highlight")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DS.Colors.textSecondary)
-                Picker("Highlight", selection: $readingSession.highlightStyle) {
+                HStack(spacing: 4) {
                     ForEach(HighlightStyle.allCases, id: \.self) { style in
-                        Text(style == .underline ? "Underline" : "Background")
-                            .tag(style)
+                        let selected = readingSession.highlightStyle == style
+                        Button {
+                            readingSession.highlightStyle = style
+                        } label: {
+                            Text(style == .underline ? "Underline" : "Background")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(selected ? DS.Colors.textPrimary : DS.Colors.textSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: DS.CornerRadius.small, style: .continuous)
+                                        .fill(selected ? DS.Colors.accent : DS.Colors.surface2)
+                                )
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Voice")
+                Text("Engine")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DS.Colors.textSecondary)
-                Picker("Voice", selection: $readingSession.selectedVoiceIdentifier) {
-                    ForEach(AVSpeechSynthesisVoice.speechVoices(), id: \.identifier) { voice in
-                        Text(voiceDisplayName(voice)).tag(voice.identifier)
+                VStack(spacing: 4) {
+                    ForEach(TTSEngine.allCases, id: \.self) { engine in
+                        Button {
+                            speechEngine.selectedEngine = engine
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: speechEngine.selectedEngine == engine ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(speechEngine.selectedEngine == engine ? DS.Colors.accent : DS.Colors.textTertiary)
+                                Text(engine.displayName)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(speechEngine.selectedEngine == engine ? DS.Colors.textPrimary : DS.Colors.textSecondary)
+                                Spacer()
+                                if engine == .kokoro || engine == .supertonic {
+                                    Text("Neural")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(DS.Colors.textTertiary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            Capsule().fill(DS.Colors.surface3)
+                                        )
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: DS.CornerRadius.small, style: .continuous)
+                                    .fill(speechEngine.selectedEngine == engine ? DS.Colors.surface2 : Color.clear)
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .labelsHidden()
+                if speechEngine.selectedEngine == .supertonic {
+                if !speechEngine.supertonicModelsReady {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button {
+                            speechEngine.downloadSupertonicModels()
+                        } label: {
+                            HStack(spacing: 8) {
+                                if speechEngine.supertonicDownloading {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Downloading models\u{2026}")
+                                        .font(.system(size: 12, weight: .medium))
+                                } else {
+                                    Image(systemName: "arrow.down.circle")
+                                        .font(.system(size: 13))
+                                    Text("Download ONNX Models")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                            }
+                        }
+                        .buttonStyle(DSSecondaryButtonStyle())
+                        .disabled(speechEngine.supertonicDownloading)
+                        Text("~200 MB from HuggingFace.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DS.Colors.textTertiary)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Supertonic voice")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(DS.Colors.textSecondary)
+                        Picker("Supertonic voice", selection: $speechEngine.selectedSupertonicVoice) {
+                            ForEach(SupertonicTTSProvider.bundledVoiceList, id: \.self) { id in
+                                Text(id).tag(id)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
+                }
+            }
+            }
+
+            if speechEngine.selectedEngine == .system {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Voice")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DS.Colors.textSecondary)
+                    Picker("Voice", selection: $readingSession.selectedVoiceIdentifier) {
+                        ForEach(AVSpeechSynthesisVoice.speechVoices(), id: \.identifier) { voice in
+                            Text(voiceDisplayName(voice)).tag(voice.identifier)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                }
+            }
+
+            if speechEngine.selectedEngine == .kokoro {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Kokoro voice")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DS.Colors.textSecondary)
+                    Picker("Kokoro voice", selection: $readingSession.selectedKokoroVoice) {
+                        ForEach(KokoroTTSProvider.bundledVoiceList, id: \.self) { id in
+                            Text(id).tag(id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    Text("First run downloads the model (~160 MB).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DS.Colors.textTertiary)
+                }
             }
         }
         .padding(.horizontal, 14)
